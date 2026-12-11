@@ -18,12 +18,17 @@ function json(body: unknown, status = 200): WorkbenchResponse {
 function errorResponse(err: unknown): WorkbenchResponse {
   const message = err instanceof Error ? err.message : String(err);
   if (/not found/i.test(message)) return json({ error: { code: "not_found", message } }, 404);
-  if (/conflict|already reviewed/i.test(message))
+  if (/conflict|already reviewed|cannot be reverted/i.test(message))
     return json({ error: { code: "conflict", message } }, 409);
   if (/cannot be deleted|archived/i.test(message))
     return json({ error: { code: "bad_request", message } }, 400);
-  if (/invalid|must|exceeds|refusing|configure|empty|required|unsupported/i.test(message))
+  if (
+    /invalid|must|exceeds|refusing|configure|empty|required|unsupported|no extractable text|no readable text|too many redirects|missing location|unable to resolve host|timed out/i.test(
+      message,
+    )
+  ) {
     return json({ error: { code: "bad_request", message } }, 400);
+  }
   return json({ error: { code: "internal_error", message } }, 500);
 }
 
@@ -229,7 +234,7 @@ export default {
                       throw new Error("items must be a non-empty array");
                     }
                     if (body.items.length > 50) {
-                      throw new Error("Batch limit is 50 items per request");
+                      throw new Error("Batch exceeds 50 items limit per request");
                     }
                     const items = body.items;
                     const outcomes = await serialized(async () => {
@@ -336,8 +341,18 @@ export default {
                       : typeof body.collectionId === "string"
                         ? [body.collectionId]
                         : undefined;
-                    const mode =
-                      typeof body.mode === "string" ? (body.mode as SearchMode) : undefined;
+                    let mode: SearchMode | undefined;
+                    if (body.mode !== undefined) {
+                      if (
+                        body.mode !== "hybrid" &&
+                        body.mode !== "lexical" &&
+                        body.mode !== "semantic" &&
+                        body.mode !== "contextual"
+                      ) {
+                        throw new Error("Invalid search mode");
+                      }
+                      mode = body.mode;
+                    }
                     const topK = typeof body.topK === "number" ? body.topK : undefined;
                     const citationBaseUrl =
                       typeof body.citationBaseUrl === "string"
@@ -359,9 +374,14 @@ export default {
                     const windowChars = request.query.window
                       ? Number.parseInt(request.query.window, 10)
                       : 600;
+                    const citationBaseUrl =
+                      typeof request.query.citationBaseUrl === "string" &&
+                      request.query.citationBaseUrl.trim()
+                        ? request.query.citationBaseUrl.trim()
+                        : citationBaseFromHeaders(request.headers);
                     const hit = db.getChunk(collectionId, chunkId, {
                       windowChars: Number.isFinite(windowChars) ? windowChars : 600,
-                      citationBaseUrl: citationBaseFromHeaders(request.headers),
+                      citationBaseUrl,
                     });
                     return json(hit);
                   }

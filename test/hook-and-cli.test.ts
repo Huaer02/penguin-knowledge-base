@@ -92,6 +92,44 @@ describe("stop hook and kb.mjs CLI integration", () => {
     expect(parsed.subagent.prompt).toContain("kb.mjs");
     expect(parsed.subagent.prompt).toContain("propose");
     expect(parsed.subagent.prompt).toContain("busy_timeout=5000");
+
+    // Edge cases: subagent origin turns, failed/aborted turns, [user_steering], [context_summary], and torn tail
+    const edgeTrace = path.join(root, "edge.jsonl");
+    const validLines = [
+      { type: "session_meta", payload: { agent_state: agentState } },
+      { type: "model_msg", payload: { type: "text", role: "user", text: "Start real task" } },
+      { type: "event_msg", payload: { type: "request_end", status: "completed" } },
+      // Failed turn should NOT count
+      { type: "event_msg", payload: { type: "request_end", status: "aborted" } },
+      // Subagent record should NOT count
+      { type: "event_msg", origin: ["child-1"], payload: { type: "request_end", status: "completed" } },
+      // [user_steering] must NOT reset the task window
+      { type: "model_msg", payload: { type: "text", role: "user", text: "[user_steering]\nKeep going\n[/user_steering]" } },
+      { type: "event_msg", payload: { type: "request_end", status: "completed" } },
+      // [context_summary] must NOT reset the task window
+      { type: "model_msg", payload: { type: "text", role: "user", text: "[context_summary]\nsummary\n[/context_summary]" } },
+      { type: "event_msg", payload: { type: "request_end", status: "completed" } },
+    ];
+    fs.writeFileSync(edgeTrace, `${makeTrace(validLines)}{"torn_json":`);
+    const edgeOut = execFileSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ hook: "stop", session_id: "s-edge", trace_path: edgeTrace }),
+      encoding: "utf8",
+    });
+    const edgeParsed = JSON.parse(edgeOut) as { output: { turns: number } };
+    expect(edgeParsed.output.turns).toBe(3);
+
+    // Disabled accumulation skips even long traces
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        accumulation: { enabled: false, turnsThreshold: 1, defaultCollectionId: "default" },
+      }),
+    );
+    const disabledOut = execFileSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ hook: "stop", session_id: "s-off", trace_path: edgeTrace }),
+      encoding: "utf8",
+    });
+    expect(disabledOut.trim()).toBe("");
   });
 
   it("executes kb.mjs CLI commands end-to-end against workbench HTTP handler", async () => {
@@ -202,8 +240,11 @@ describe("stop hook and kb.mjs CLI integration", () => {
         [cli, "get", "--collection", "default", "--chunk", searched.results[0]!.chunkId],
         { env, encoding: "utf8" },
       );
-      const fetchedChunk = JSON.parse(getOut.stdout) as { text: string };
+      const fetchedChunk = JSON.parse(getOut.stdout) as { text: string; citationUrl: string };
       expect(fetchedChunk.text).toContain("drain connections");
+      expect(fetchedChunk.citationUrl).toContain(
+        "/api/projects/p1/agents/a1/workbenches/knowledge-base/ui/index.html?",
+      );
 
       const proposeOut = await execFileAsync(
         process.execPath,

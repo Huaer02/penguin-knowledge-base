@@ -136,11 +136,18 @@ describe("multi-source parsers and chunkers", () => {
 
     await expect(validatePublicHttpUrl("http://127.0.0.1:7368/secret")).rejects.toThrow(/Refusing/);
     await expect(validatePublicHttpUrl("http://169.254.169.254/latest")).rejects.toThrow(/Refusing/);
+    await expect(validatePublicHttpUrl("http://user:pass@example.com/")).rejects.toThrow(/credentials/);
     await expect(validatePublicHttpUrl("file:///etc/passwd")).rejects.toThrow(/http/);
     expect(isPrivateIp("::ffff:7f00:1")).toBe(true);
+    expect(isPrivateIp("0:0:0:0:0:0:0:1")).toBe(true);
+    expect(isPrivateIp("0:0:0:0:0:ffff:7f00:1")).toBe(true);
+    expect(isPrivateIp("2001:0db8::1")).toBe(true);
+    expect(isPrivateIp("2002:7f00:0001::")).toBe(true);
+    expect(isPrivateIp("64:ff9b::127.0.0.1")).toBe(true);
     expect(isPrivateIp("100.64.0.1")).toBe(true);
     expect(isPrivateIp("fe80::1")).toBe(true);
     expect(isPrivateIp("93.184.216.34")).toBe(false);
+    expect(isPrivateIp("2606:4700:4700::1111")).toBe(false);
   });
 
   it("enforces public IP checks at the connection layer across initial requests and redirects", async () => {
@@ -217,7 +224,42 @@ describe("multi-source parsers and chunkers", () => {
         }),
       ).rejects.toThrow(/Refusing/);
 
-      // 4. Valid public-to-public redirect succeeds and preserves final URL
+      // 4. Mixed public+private DNS answer, protocol-relative redirect //127.0.0.1, and > MAX_REDIRECTS all rejected
+      await expect(
+        fetchWebSource("https://mixed.example/", {
+          lookupAll: async () => [
+            { address: "93.184.216.34", family: 4 },
+            { address: "127.0.0.1", family: 4 },
+          ],
+        }),
+      ).rejects.toThrow(/Refusing/);
+      expect(privateServerHits).toBe(0);
+
+      await expect(
+        fetchWebSource("https://public.example/start", {
+          lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+          transport: async () => ({
+            status: 302,
+            headers: { location: `//127.0.0.1:${port}/admin` },
+            body: Buffer.alloc(0),
+          }),
+        }),
+      ).rejects.toThrow(/Refusing/);
+      expect(privateServerHits).toBe(0);
+
+      await expect(
+        fetchWebSource("https://loop.example/0", {
+          maxRedirects: 2,
+          lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+          transport: async (url) => ({
+            status: 302,
+            headers: { location: `https://loop.example/${Number(url.pathname.slice(1)) + 1}` },
+            body: Buffer.alloc(0),
+          }),
+        }),
+      ).rejects.toThrow(/Too many redirects/);
+
+      // 5. Valid public-to-public redirect succeeds and preserves final URL
       const ok = await fetchWebSource("https://a.example/old", {
         lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
         transport: async (url) => {
@@ -260,5 +302,114 @@ describe("multi-source parsers and chunkers", () => {
     expect(chunks[1]?.locator).toMatchObject({ type: "pdf", pageStart: 2, pageEnd: 2 });
 
     await expect(extractPdfText(new TextEncoder().encode("not a pdf"))).rejects.toThrow(/Invalid PDF/);
+  });
+
+  it("extracts Skia/Chrome-style PDFs with ActualText, same-line Td, TJ CMap literals, and inherited Resources", async () => {
+    const cmap1 = [
+      "/CIDInit /ProcSet findresource begin",
+      "begincmap",
+      "1 begincodespacerange",
+      "<00> <FF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<03> <0020>",
+      "<E2> <2F00>",
+      "endbfchar",
+      "1 beginbfrange",
+      "<50> <52> [<0050> <0065> <006E>]",
+      "endbfrange",
+      "endcmap",
+    ].join("\n");
+
+    const page1Stream = [
+      "BT",
+      "/F1 20 Tf",
+      "1 0 0 -1 32 80 Tm",
+      "/Span<</ActualText <FEFF4E00> >> BDC",
+      "<E2> Tj",
+      "EMC",
+      "<50> Tj",
+      "12.5 0 Td <51> Tj",
+      "10.0 0 Td <52> Tj",
+      "/G3 gs",
+      "/Span<</ActualText (fi) >> BDC",
+      "8.0 0 Td <03> Tj",
+      "EMC",
+      "[(P) -150 (Q)] TJ",
+      "ET",
+      "BT",
+      "/F1 12 Tf",
+      "1 0 0 -1 39 140 Tm",
+      "(<\\120>) Tj",
+      "ET",
+      "BT",
+      "/F1 12 Tf",
+      "1 0 0 -1 200 140 Tm",
+      "(\\121\\122) Tj",
+      "ET",
+    ].join("\n");
+
+    const objs = [
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+      "2 0 obj\n<< /Type /Pages /Resources << /Font << /F1 4 0 R >> >> /Kids [3 0 R] /Count 1 >>\nendobj\n",
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n",
+      "4 0 obj\n<< /Type /Font /Subtype /Type3 /ToUnicode 5 0 R >>\nendobj\n",
+      `5 0 obj\n<< /Length ${Buffer.byteLength(cmap1, "latin1")} >>\nstream\n${cmap1}\nendstream\nendobj\n`,
+    ];
+    const compressed = deflateSync(Buffer.from(page1Stream, "latin1"));
+    objs.push(
+      `6 0 obj\n<< /Filter /FlateDecode /Length ${compressed.length} >>\nstream\n${compressed.toString("latin1")}\nendstream\nendobj\n`,
+    );
+    const pdf = Buffer.from(`%PDF-1.4\n${objs.join("")}%%EOF\n`, "latin1");
+
+    const extracted = await extractPdfText(pdf);
+    expect(extracted.pages).toHaveLength(1);
+    const pageText = extracted.pages[0]!.text;
+    expect(pageText).toContain("一PenfiP");
+    expect(pageText).not.toContain("þÿ");
+    expect(pageText).not.toContain("P\ne\nn");
+    expect(pageText).toContain("<P>\ten");
+  });
+
+  it("extracts PDFs using /ObjStm object streams, Form XObjects (Do), and 2-byte CMaps", async () => {
+    const cmap2 = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<0001> <4E2D>",
+      "<0002> <6587>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+
+    const formStream = Buffer.from("BT\n/F2 12 Tf\n1 0 0 1 20 680 Tm\n<00010002> Tj\nET", "latin1");
+    const pageStream = Buffer.from("/Fm1 Do", "latin1");
+
+    // Pack object 2 (Pages) and object 3 (Page) inside an /ObjStm (obj 7)
+    const obj2Body = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+    const obj3Body =
+      "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F2 4 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 8 0 R >>";
+    const headerStr = `2 0 3 ${obj2Body.length + 1} `;
+    const objStmRaw = deflateSync(Buffer.from(`${headerStr}${obj2Body} ${obj3Body}`, "latin1"));
+
+    const cmapCompressed = deflateSync(Buffer.from(cmap2, "latin1"));
+    const formCompressed = deflateSync(formStream);
+    const pageCompressed = deflateSync(pageStream);
+
+    const objs = [
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+      "4 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 5 0 R >>\nendobj\n",
+      `5 0 obj\n<< /Filter /FlateDecode /Length ${cmapCompressed.length} >>\nstream\n${cmapCompressed.toString("latin1")}\nendstream\nendobj\n`,
+      `6 0 obj\n<< /Type /XObject /Subtype /Form /Filter /FlateDecode /Length ${formCompressed.length} >>\nstream\n${formCompressed.toString("latin1")}\nendstream\nendobj\n`,
+      `7 0 obj\n<< /Type /ObjStm /N 2 /First ${headerStr.length} /Filter /FlateDecode /Length ${objStmRaw.length} >>\nstream\n${objStmRaw.toString("latin1")}\nendstream\nendobj\n`,
+      `8 0 obj\n<< /Filter /FlateDecode /Length ${pageCompressed.length} >>\nstream\n${pageCompressed.toString("latin1")}\nendstream\nendobj\n`,
+    ];
+    const pdf = Buffer.from(`%PDF-1.5\n${objs.join("")}%%EOF\n`, "latin1");
+
+    const extracted = await extractPdfText(pdf);
+    expect(extracted.pages).toHaveLength(1);
+    expect(extracted.pages[0]!.text).toBe("中文");
   });
 });

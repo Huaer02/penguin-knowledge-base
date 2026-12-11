@@ -1018,8 +1018,9 @@ export class KnowledgeStore {
     vectorError: string | null;
     warning?: string;
   }> {
+    const col = this.requireCollection(collectionId);
+    if (col.archived) throw new Error("Collection is archived");
     const cleanName = path.basename(filename.trim()) || "upload.txt";
-    const originalHash = await this.saveOriginalBytes(bytes);
     const kind = inferKindFromFilename(cleanName);
     let text = "";
     let pages: Array<{ page: number; text: string }> | undefined;
@@ -1031,8 +1032,18 @@ export class KnowledgeStore {
       pages = extracted.pages;
       warning = extracted.warning;
     } else {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("File must be valid UTF-8 text");
+      }
     }
+    if (!text.trim()) throw new Error("Document text must be non-empty");
+    if (text.trim().length > MAX_TEXT_CHARS) {
+      throw new Error(`Document text exceeds ${MAX_TEXT_CHARS} characters limit`);
+    }
+
+    const originalHash = await this.saveOriginalBytes(bytes);
 
     const stableSource = opts?.source?.trim() || `file://${encodeURIComponent(cleanName)}`;
     const displayTitle = opts?.title?.trim() || cleanName;
@@ -1752,18 +1763,20 @@ export class KnowledgeStore {
         const bytes = Buffer.from(rawB64, "base64");
         const actual = createHash("sha256").update(bytes).digest("hex");
         if (actual !== hash) {
-          throw new Error(`Backup original file checksum mismatch for ${hash}`);
+          throw new Error(`Invalid backup original file checksum for ${hash}`);
         }
         decodedOriginals.push({ hash, bytes });
       }
     }
 
+    const writtenTargets: string[] = [];
     for (const item of decodedOriginals) {
       const target = assertNoSymlinkPath(this.originalsDir, [item.hash]);
       if (!fs.existsSync(target)) {
         const tmp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
         fs.writeFileSync(tmp, item.bytes);
         fs.renameSync(tmp, target);
+        writtenTargets.push(target);
       }
     }
 
@@ -1858,6 +1871,9 @@ export class KnowledgeStore {
       this.#db.exec("COMMIT");
     } catch (err) {
       this.#db.exec("ROLLBACK");
+      for (const target of writtenTargets) {
+        fs.rmSync(target, { force: true });
+      }
       throw err;
     }
 

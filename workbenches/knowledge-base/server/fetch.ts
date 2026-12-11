@@ -38,6 +38,41 @@ function isPrivateIpv4Parts(a: number, b: number, c: number): boolean {
   return false;
 }
 
+function parseIpv6Hextets(ip: string): number[] | null {
+  const clean = ip.replace(/^\[|\]$/g, "").split("%")[0]?.toLowerCase() ?? "";
+  if (!clean) return null;
+  const parts = clean.split("::");
+  if (parts.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1 || net.isIP(tok) !== 4) return null;
+        const octets = tok.split(".").map((n) => Number.parseInt(n, 10));
+        out.push(((octets[0]! << 8) | octets[1]!) >>> 0);
+        out.push(((octets[2]! << 8) | octets[3]!) >>> 0);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(parts[0] ?? "");
+  if (!left) return null;
+  if (parts.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(parts[1] ?? "");
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 export function isPrivateIp(ip: string): boolean {
   const clean = ip.replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   const family = net.isIP(clean);
@@ -48,27 +83,34 @@ export function isPrivateIp(ip: string): boolean {
     return isPrivateIpv4Parts(a, b, c);
   }
   if (family === 6) {
-    const lower = clean.toLowerCase();
-    if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("::ffff:")) {
-      const tail = lower.slice("::ffff:".length);
-      if (net.isIP(tail) === 4) return isPrivateIp(tail);
-      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-      if (hexPair) {
-        const hi = Number.parseInt(hexPair[1]!, 16);
-        const lo = Number.parseInt(hexPair[2]!, 16);
-        return isPrivateIpv4Parts((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
-      }
-      return true;
+    const h = parseIpv6Hextets(clean);
+    if (!h) return true;
+    const isAllZero = h.every((x) => x === 0);
+    const isLoopback = h.slice(0, 7).every((x) => x === 0) && h[7] === 1;
+    if (isAllZero || isLoopback) return true;
+
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+    if (
+      h.slice(0, 5).every((x) => x === 0) &&
+      (h[5] === 0xffff || h[5] === 0x0000)
+    ) {
+      return isPrivateIpv4Parts((h[6]! >> 8) & 0xff, h[6]! & 0xff, (h[7]! >> 8) & 0xff);
     }
-    if (/^(?:fc|fd)/i.test(lower)) return true; // ULA fc00::/7
-    if (/^fe[89ab]/i.test(lower)) return true; // link-local fe80::/10
-    if (/^fec0:/i.test(lower)) return true; // deprecated site-local
-    if (lower.startsWith("ff")) return true; // multicast ff00::/8
-    if (lower.startsWith("100:")) return true; // discard-only 100::/64
-    if (lower.startsWith("2001:db8:")) return true; // documentation
-    if (lower.startsWith("2001:0:")) return true; // Teredo
-    if (lower.startsWith("64:ff9b:")) return true; // NAT64
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0)) {
+      return isPrivateIpv4Parts((h[6]! >> 8) & 0xff, h[6]! & 0xff, (h[7]! >> 8) & 0xff);
+    }
+    // 6to4 (2002::/16) encapsulating IPv4 in h[1], h[2]
+    if (h[0] === 0x2002) {
+      return isPrivateIpv4Parts((h[1]! >> 8) & 0xff, h[1]! & 0xff, (h[2]! >> 8) & 0xff);
+    }
+    if ((h[0]! & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+    if ((h[0]! & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((h[0]! & 0xffc0) === 0xfec0) return true; // site-local fec0::/10
+    if ((h[0]! & 0xff00) === 0xff00) return true; // multicast ff00::/8
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true; // discard 100::/64
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true; // documentation 2001:db8::/32
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true; // Teredo 2001:0::/32
     return false;
   }
   return true;
@@ -113,6 +155,9 @@ export async function validatePublicHttpUrl(
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Only http:// and https:// URLs are supported");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Refusing URL with embedded credentials");
   }
   const addresses = await resolvePublicAddresses(parsed.hostname, lookupAll);
   return { url: parsed, addresses };
@@ -224,6 +269,14 @@ export const defaultPinnedTransport: PinnedTransport = (
         res.on("error", finishErr);
       },
     );
+
+    req.on("socket", (socket) => {
+      socket.on("connect", () => {
+        if (socket.remoteAddress && isPrivateIp(socket.remoteAddress)) {
+          req.destroy(new Error("Refusing private or loopback IP address"));
+        }
+      });
+    });
 
     req.on("timeout", () => {
       req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));

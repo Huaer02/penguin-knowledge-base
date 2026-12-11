@@ -24,13 +24,19 @@ Standalone, Agent-owned Knowledge Base plugin for [PenguinHarness](https://githu
   - **Included in backup**: collections, sources, all immutable document versions (current and historical), text chunks, candidates/findings, and preserved original binary files (base64-encoded and SHA-256 verified on restore, so both current and historical originals remain downloadable). Lexical/contextual BM25 indexes are rebuilt automatically on restore.
   - **Excluded from backup**: API keys / model credentials (`config.json`) and pre-computed embedding vectors. When restoring into an instance with embeddings enabled, hybrid search falls back to BM25 until you click **Rebuild vectors for collection** in **Settings**.
 
+## Storage, Subprocesses & Network Scope
+
+- **Storage**: Persists `kb.db` (`node:sqlite`), `originals/` binary snapshots, and `config.json` strictly inside the host-assigned `host.dataPaths().dataDir` (no writes outside the Agent's workbench data folder).
+- **Subprocesses**: `hooks/stop.mjs` runs at the Stop hook point and delegates long-task review to a background subagent; `skills/knowledge-base/scripts/kb.mjs` calls the local workbench HTTP API using `PENGUIN_API_URL` / `PENGUIN_API_TOKEN`; PDF extraction uses built-in `node:zlib` first and invokes `pdftotext` or `python3` (`fitz`/`pypdf`) only as optional fallbacks if installed on the host.
+- **Network**: Lexical BM25 works offline. Outbound HTTP(S) traffic occurs only when the user explicitly imports a public URL (`ingest-url`, which enforces public IP validation at the socket connection layer across initial requests and redirects) or configures/inherits an external embeddings endpoint (`KB_EMBEDDINGS_*` or custom **Settings**).
+
 ## Development & Verification
 
 ```bash
 pnpm install --ignore-scripts
 pnpm run build       # generates ifaces.json via penguin-gen-ifaces
 pnpm run typecheck   # tsc --noEmit
-pnpm test            # vitest run (14 unit & handler tests)
+pnpm test            # vitest run (20 unit & handler tests)
 ```
 
 ## Install into an Isolated PenguinHarness Instance

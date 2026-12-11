@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -197,6 +197,35 @@ describe("knowledge-base workbench handler", () => {
       expect(
         Object.keys((backup.body as { originals: Record<string, string> }).originals),
       ).toContain(v2OrigHash);
+
+      // Checksum-tampered original in backup is rejected atomically (nothing written to db or originals)
+      const tamperedBackup = structuredClone(backup.body) as {
+        originals: Record<string, string>;
+      };
+      tamperedBackup.originals[v1OrigHash] = Buffer.from("tampered").toString("base64");
+      const wbTampered = makeHost();
+      try {
+        const badRestore = await req(wbTampered.handle, "POST", "/restore", tamperedBackup);
+        expect(badRestore.status).toBe(400);
+        const srcsAfterBad = await req(wbTampered.handle, "GET", "/collections/default/sources");
+        expect((srcsAfterBad.body as { sources: unknown[] }).sources).toHaveLength(0);
+      } finally {
+        wbTampered.dispose();
+      }
+
+      // Legacy backup without originals restores metadata cleanly and missing file returns 404 (never 500)
+      const legacyBackup = structuredClone(backup.body) as Record<string, unknown>;
+      delete legacyBackup.originals;
+      const wbLegacy = makeHost();
+      try {
+        const legRes = await req(wbLegacy.handle, "POST", "/restore", legacyBackup);
+        expect(legRes.status).toBe(200);
+        expect((legRes.body as { restored: { originals: number } }).restored.originals).toBe(0);
+        const missingDl = await req(wbLegacy.handle, "GET", `/collections/default/files/${v1OrigHash}`);
+        expect(missingDl.status).toBe(404);
+      } finally {
+        wbLegacy.dispose();
+      }
 
       const wb2 = makeHost();
       try {
@@ -645,6 +674,30 @@ describe("knowledge-base workbench handler", () => {
       expect((searchOff.body as { modeUsed: string }).modeUsed).toBe("lexical");
       expect(authHeadersA.length).toBe(callsBeforeDisable);
 
+      // Explicit disable persists across workbench reload/reopen even while KB_EMBEDDINGS_* remains in process.env
+      let disposeReopened = () => {};
+      const wbReopened = workbenchPkg.modules.Workbench.create({
+        use: { host: { dataPaths: () => wb.dirs } } as never,
+        effect: (fn: () => void) => {
+          disposeReopened = fn;
+        },
+      });
+      try {
+        const cfgReopened = await req(wbReopened.api.main.handle, "GET", "/config");
+        expect(
+          (cfgReopened.body as { config: { embeddingsSource: string; hasEnvEmbeddings: boolean } })
+            .config,
+        ).toMatchObject({ embeddingsSource: "disabled", hasEnvEmbeddings: true });
+        await req(wbReopened.api.main.handle, "POST", "/collections/default/ingest", {
+          source: "doc/b2.md",
+          title: "Doc B2",
+          text: "Still disabled after reopen.",
+        });
+        expect(authHeadersA.length).toBe(callsBeforeDisable);
+      } finally {
+        disposeReopened();
+      }
+
       // 3. Custom config A -> switching URL to B refuses __KEEP__ / empty key
       await req(wb.handle, "PUT", "/config", {
         embeddings: {
@@ -710,6 +763,176 @@ describe("knowledge-base workbench handler", () => {
       else process.env.KB_EMBEDDINGS_MODEL = prevEnv.model;
       await new Promise<void>((r) => srvA.close(() => r()));
       await new Promise<void>((r) => srvB.close(() => r()));
+    }
+  });
+
+  it("enforces batch limits, upload validation, expectedVersion conflicts, collection archive/delete GC, and concurrency", async () => {
+    const wb = makeHost();
+    try {
+      // 1. Batch ingest: 50 items ok, 51 items rejected with 400, mixed batch isolates failures
+      const items50 = Array.from({ length: 50 }, (_, i) => ({
+        source: `batch/${i}.md`,
+        title: `Batch ${i}`,
+        text: `Batch document number ${i} content.`,
+      }));
+      const batchOk = await req(wb.handle, "POST", "/collections/default/ingest-batch", {
+        items: items50,
+      });
+      expect(batchOk.status).toBe(200);
+      expect((batchOk.body as { items: unknown[] }).items).toHaveLength(50);
+
+      const items51 = [...items50, { source: "batch/50.md", title: "Batch 50", text: "Overflow" }];
+      const batch51 = await req(wb.handle, "POST", "/collections/default/ingest-batch", {
+        items: items51,
+      });
+      expect(batch51.status).toBe(400);
+
+      const mixedBatch = await req(wb.handle, "POST", "/collections/default/ingest-batch", {
+        items: [
+          { source: "batch/good.md", title: "Good", text: "Valid batch body." },
+          { source: "batch/empty.md", title: "Empty", text: "   " },
+        ],
+      });
+      expect(mixedBatch.status).toBe(200);
+      const mixedOutcomes = (mixedBatch.body as { items: Array<{ status: string }> }).items;
+      expect(mixedOutcomes.map((i) => i.status)).toEqual(["published", "failed"]);
+
+      // 2. Upload negative boundaries must return 400 and leave ZERO orphan files in originals/
+      const origDir = path.join(wb.dirs.dataDir, "originals");
+      const beforeOrphans = readdirSync(origDir).length;
+
+      const badUtf8 = await req(wb.handle, "POST", "/collections/default/upload", null, {
+        bytes: new Uint8Array([0xff, 0xfe, 0x00, 0x80]),
+        query: { name: "binary.txt" },
+      });
+      expect(badUtf8.status).toBe(400);
+
+      const scannedPdf = await req(wb.handle, "POST", "/collections/default/upload", null, {
+        bytes: new TextEncoder().encode("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"),
+        query: { name: "scanned.pdf" },
+      });
+      expect(scannedPdf.status).toBe(400);
+
+      const emptyUpload = await req(wb.handle, "POST", "/collections/default/upload", null, {
+        bytes: new Uint8Array(0),
+        query: { name: "empty.md" },
+      });
+      expect(emptyUpload.status).toBe(400);
+
+      expect(readdirSync(origDir).length).toBe(beforeOrphans);
+
+      // 3. expectedVersion conflict returns 409; invalid search mode returns 400
+      const vInit = await req(wb.handle, "POST", "/collections/default/ingest", {
+        source: "ver/doc.md",
+        title: "Versioned",
+        text: "v1 text",
+        expectedVersion: null,
+      });
+      expect(vInit.status).toBe(201);
+      const conflict = await req(wb.handle, "POST", "/collections/default/ingest", {
+        source: "ver/doc.md",
+        title: "Versioned",
+        text: "v2 text",
+        expectedVersion: "wrong-version-id",
+      });
+      expect(conflict.status).toBe(409);
+
+      const badSearchMode = await req(wb.handle, "POST", "/search", {
+        query: "Versioned",
+        mode: "bogus",
+      });
+      expect(badSearchMode.status).toBe(400);
+
+      // 4. Collection archive, unarchive, delete + original GC while keeping shared originals
+      const delDefault = await req(wb.handle, "DELETE", "/collections/default");
+      expect(delDefault.status).toBe(400);
+
+      const col2 = await req(wb.handle, "POST", "/collections", { name: "Temp Suite" });
+      expect(col2.status).toBe(201);
+      const col2Id = (col2.body as { collection: { id: string } }).collection.id;
+
+      const sharedBytes = new TextEncoder().encode("# Shared Bytes\n\nSame binary uploaded twice.");
+      const uDef = await req(wb.handle, "POST", "/collections/default/upload", null, {
+        bytes: sharedBytes,
+        query: { name: "shared.md" },
+      });
+      const uCol2 = await req(wb.handle, "POST", "/collections/" + col2Id + "/upload", null, {
+        bytes: sharedBytes,
+        query: { name: "shared.md" },
+      });
+      const uniqueBytes = new TextEncoder().encode("# Unique Col2\n\nOnly inside col2.");
+      const uUnique = await req(wb.handle, "POST", "/collections/" + col2Id + "/upload", null, {
+        bytes: uniqueBytes,
+        query: { name: "unique-col2.md" },
+      });
+      expect(uDef.status).toBe(201);
+      expect(uCol2.status).toBe(201);
+      expect(uUnique.status).toBe(201);
+
+      // Archive col2 -> excluded from search and refuses new ingest
+      await req(wb.handle, "PUT", `/collections/${col2Id}`, { archived: true });
+      const archSearch = await req(wb.handle, "POST", "/search", {
+        query: "Only inside col2",
+        collectionIds: [col2Id],
+      });
+      expect((archSearch.body as { results: unknown[] }).results).toHaveLength(0);
+      const archIngest = await req(wb.handle, "POST", `/collections/${col2Id}/ingest`, {
+        source: "x.md",
+        title: "X",
+        text: "Blocked while archived",
+      });
+      expect(archIngest.status).toBe(400);
+
+      // Unarchive -> searchable again; disable source -> excluded from search but chunk remains readable
+      await req(wb.handle, "PUT", `/collections/${col2Id}`, { archived: false });
+      const unarchSearch = await req(wb.handle, "POST", "/search", {
+        query: "Only inside col2",
+        collectionIds: [col2Id],
+      });
+      const uniqueChunkId = (unarchSearch.body as { results: Array<{ chunkId: string }> }).results[0]!.chunkId;
+      const uniqueSrcId = (uUnique.body as { sourceId: string }).sourceId;
+      await req(wb.handle, "PUT", `/collections/${col2Id}/sources/${uniqueSrcId}`, { enabled: false });
+      const disabledSearch = await req(wb.handle, "POST", "/search", {
+        query: "Only inside col2",
+        collectionIds: [col2Id],
+      });
+      expect((disabledSearch.body as { results: unknown[] }).results).toHaveLength(0);
+      const disabledChunk = await req(
+        wb.handle,
+        "GET",
+        `/collections/${col2Id}/chunks/${encodeURIComponent(uniqueChunkId)}`,
+      );
+      expect(disabledChunk.status).toBe(200);
+      expect((disabledChunk.body as { enabled: boolean }).enabled).toBe(false);
+
+      // Delete col2 -> deletes unique original file, preserves shared original referenced by default
+      const uniqueDetail = await req(wb.handle, "GET", `/collections/${col2Id}/sources/${uniqueSrcId}`);
+      const uniqueHash = (uniqueDetail.body as { source: { originalHash: string } }).source.originalHash;
+      const sharedDetail = await req(
+        wb.handle,
+        "GET",
+        `/collections/default/sources/${(uDef.body as { sourceId: string }).sourceId}`,
+      );
+      const sharedHash = (sharedDetail.body as { source: { originalHash: string } }).source.originalHash;
+
+      await req(wb.handle, "DELETE", `/collections/${col2Id}`);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(readdirSync(origDir)).not.toContain(uniqueHash);
+      expect(readdirSync(origDir)).toContain(sharedHash);
+
+      // 5. Concurrent writes serialize cleanly without SQLITE_BUSY
+      const concurrent = await Promise.all(
+        Array.from({ length: 10 }, (_, idx) =>
+          req(wb.handle, "POST", "/collections/default/ingest", {
+            source: `concurrent/${idx}.md`,
+            title: `Concurrent ${idx}`,
+            text: `Concurrent write payload ${idx}.`,
+          }),
+        ),
+      );
+      expect(concurrent.every((r) => r.status === 201)).toBe(true);
+    } finally {
+      wb.dispose();
     }
   });
 });

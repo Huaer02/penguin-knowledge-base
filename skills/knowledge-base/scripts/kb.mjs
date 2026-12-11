@@ -222,9 +222,10 @@ async function main() {
     case "get": {
       if (!flags.chunk) throw new Error("--chunk is required");
       const windowChars = flags.window ? Number.parseInt(flags.window, 10) : 600;
+      const w = Number.isFinite(windowChars) ? windowChars : 600;
       result = await requestJson(
         ctx,
-        `/collections/${encodeURIComponent(collection)}/chunks/${encodeURIComponent(flags.chunk)}?window=${Number.isFinite(windowChars) ? windowChars : 600}`,
+        `/collections/${encodeURIComponent(collection)}/chunks/${encodeURIComponent(flags.chunk)}?window=${w}&citationBaseUrl=${encodeURIComponent(ctx.citationBaseUrl)}`,
       );
       break;
     }

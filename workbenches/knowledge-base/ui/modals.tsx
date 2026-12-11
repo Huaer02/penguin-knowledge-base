@@ -536,7 +536,11 @@ export function SettingsModal({
         setRestoreNotice(rebuildMsg);
         onNotify(rebuildMsg);
       } else {
-        onNotify(summary);
+        onNotify(
+          zh
+            ? `${summary}（备份不含向量索引，若后续开启向量检索请重建向量）`
+            : `${summary} (vectors are excluded; rebuild vectors if embeddings are enabled later)`,
+        );
         onClose();
       }
     } catch (err) {
