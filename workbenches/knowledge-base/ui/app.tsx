@@ -129,6 +129,7 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (importOpen || settingsOpen) return;
     const syncQuietly = () => {
       if (document.visibilityState !== "visible") return;
       void refreshAll(collectionId);
@@ -141,7 +142,7 @@ function App() {
       document.removeEventListener("visibilitychange", syncQuietly);
       window.removeEventListener("focus", syncQuietly);
     };
-  }, [collectionId, refreshAll]);
+  }, [collectionId, importOpen, refreshAll, settingsOpen]);
 
   useEffect(() => {
     if (!initialChunk) return;

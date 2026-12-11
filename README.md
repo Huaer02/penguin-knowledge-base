@@ -13,13 +13,16 @@ Standalone, Agent-owned Knowledge Base plugin for [PenguinHarness](https://githu
 - **Hybrid Retrieval & Decoupled Indexing**:
   - Persisted `node:sqlite` storage under `host.dataPaths().dataDir` with separated sources/versions, lexical & contextual BM25 inverted indexes, and optional vector storage.
   - Supports `lexical`, `contextual`, `semantic`, and `hybrid` (Reciprocal Rank Fusion, `k = 60`) with graceful fallback to lexical BM25 when unconfigured.
+  - Distinguishes host-inherited `KB_EMBEDDINGS_*` environment settings, custom endpoint settings, and explicit disable (`BM25 only`): disabling embeddings guarantees neither ingestion nor search contacts external embedding endpoints, and changing the endpoint URL requires entering the new service's API key.
   - Independent vector rebuilds on embedding model switch without duplicating document versions.
 - **Inline Versioned Citations**:
   - `kb.mjs search` and `kb.mjs get` return `citationUrl` links pointing directly to the Workbench evidence card with verbatim excerpts, `<mark>` surrounding context, original file download, and historical/disabled warnings.
 - **Continuous Stop-Hook Accumulation**:
   - `hooks/stop.mjs` triggers when a Task exceeds `turnsThreshold` (default `30`), delegates deduplication and extraction to a background subagent, and in default `auto` mode publishes findings directly into retrieval with a Workbench notice banner, 15s polling Toast, and one-click `revert` (optional `review` mode available in **Settings**).
-- **Backup & Restore**:
-  - Export and restore full JSON snapshots (`format: 2`) from the Workbench **Settings** modal.
+- **Backup & Restore Scope**:
+  - Export and restore JSON snapshots (`format: 2`) from the Workbench **Settings** modal.
+  - **Included in backup**: collections, sources, all immutable document versions (current and historical), text chunks, candidates/findings, and preserved original binary files (base64-encoded and SHA-256 verified on restore, so both current and historical originals remain downloadable). Lexical/contextual BM25 indexes are rebuilt automatically on restore.
+  - **Excluded from backup**: API keys / model credentials (`config.json`) and pre-computed embedding vectors. When restoring into an instance with embeddings enabled, hybrid search falls back to BM25 until you click **Rebuild vectors for collection** in **Settings**.
 
 ## Development & Verification
 

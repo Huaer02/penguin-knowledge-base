@@ -114,8 +114,26 @@ export function rrfFuse(
     .map(([index, score]) => ({ index, score }));
 }
 
+export function isGoogleEmbeddingUrl(url: string): boolean {
+  const clean = url.trim();
+  return (
+    /\/api\/google(?:\/|$)/i.test(clean) ||
+    /generativelanguage\.googleapis\.com/i.test(clean) ||
+    /:(batchEmbedContents|embedContent)$/i.test(clean)
+  );
+}
+
+export function normalizeGoogleBaseUrl(url: string): string {
+  return url
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/v1beta\/models(?:\/[^/]+)?(?::(?:batchEmbedContents|embedContent))?$/i, "")
+    .replace(/\/+$/, "");
+}
+
 export function normalizeEmbeddingsEndpoint(url: string): string {
   const clean = url.trim().replace(/\/+$/, "");
+  if (isGoogleEmbeddingUrl(clean)) return normalizeGoogleBaseUrl(clean);
   return /\/embeddings$/i.test(clean) ? clean : `${clean}/embeddings`;
 }
 
@@ -123,11 +141,162 @@ export function embeddingModelKey(cfg: EmbeddingsConfig): string {
   return `${cfg.model}@${normalizeEmbeddingsEndpoint(cfg.url)}#${cfg.dimensions ?? "default"}`;
 }
 
+function assertValidVector(vec: unknown): number[] {
+  if (
+    !Array.isArray(vec) ||
+    vec.length === 0 ||
+    !vec.every((n) => typeof n === "number" && Number.isFinite(n))
+  ) {
+    throw new Error("Invalid embedding vector returned by upstream endpoint");
+  }
+  return vec as number[];
+}
+
+/** Remember endpoints/models (such as Vertex AI gemini-embedding-001) that only allow 1 content per request. */
+const googleSingleOnlyKeys = new Set<string>();
+
+async function embedGoogleBatchOneByOne(
+  texts: string[],
+  cfg: EmbeddingsConfig,
+  timeoutMs: number,
+  useSingleEndpoint: boolean,
+  concurrency = 4,
+): Promise<number[][]> {
+  const base = normalizeGoogleBaseUrl(cfg.url);
+  const modelId = cfg.model.trim().replace(/^models\//, "");
+  const modelName = `models/${modelId}`;
+  const url = useSingleEndpoint
+    ? `${base}/v1beta/models/${encodeURIComponent(modelId)}:embedContent`
+    : `${base}/v1beta/models/${encodeURIComponent(modelId)}:batchEmbedContents`;
+  const results = new Array<number[]>(texts.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < texts.length) {
+      const idx = cursor++;
+      const text = texts[idx]!;
+      const body = useSingleEndpoint
+        ? {
+            content: { parts: [{ text }] },
+            ...(cfg.dimensions && cfg.dimensions > 0
+              ? { outputDimensionality: cfg.dimensions }
+              : {}),
+          }
+        : {
+            requests: [
+              {
+                model: modelName,
+                content: { parts: [{ text }] },
+                ...(cfg.dimensions && cfg.dimensions > 0
+                  ? { outputDimensionality: cfg.dimensions }
+                  : {}),
+              },
+            ],
+          };
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": cfg.apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!r.ok) {
+        const errTxt = await r.text().catch(() => "");
+        const redacted = cfg.apiKey ? errTxt.replaceAll(cfg.apiKey, "[redacted]") : errTxt;
+        throw new Error(`Embeddings request failed: HTTP ${r.status} ${redacted.slice(0, 240)}`);
+      }
+      const payload = (await r.json()) as {
+        embedding?: { values?: unknown };
+        embeddings?: Array<{ values?: unknown }>;
+      };
+      const vec = useSingleEndpoint ? payload.embedding?.values : payload.embeddings?.[0]?.values;
+      results[idx] = assertValidVector(vec);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, texts.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+async function embedGoogleBatch(
+  batch: string[],
+  cfg: EmbeddingsConfig,
+  timeoutMs: number,
+): Promise<number[][]> {
+  const modelKey = embeddingModelKey(cfg);
+  if (batch.length > 1 && googleSingleOnlyKeys.has(modelKey)) {
+    return embedGoogleBatchOneByOne(batch, cfg, timeoutMs, false);
+  }
+
+  const base = normalizeGoogleBaseUrl(cfg.url);
+  const modelId = cfg.model.trim().replace(/^models\//, "");
+  const modelName = `models/${modelId}`;
+  const batchUrl = `${base}/v1beta/models/${encodeURIComponent(modelId)}:batchEmbedContents`;
+
+  const res = await fetch(batchUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-goog-api-key": cfg.apiKey,
+    },
+    body: JSON.stringify({
+      requests: batch.map((text) => ({
+        model: modelName,
+        content: { parts: [{ text }] },
+        ...(cfg.dimensions && cfg.dimensions > 0
+          ? { outputDimensionality: cfg.dimensions }
+          : {}),
+      })),
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    if (res.status === 404) {
+      return embedGoogleBatchOneByOne(batch, cfg, timeoutMs, true);
+    }
+    if (
+      batch.length > 1 &&
+      res.status === 400 &&
+      /one embedding content per request|batch.*not supported/i.test(text)
+    ) {
+      googleSingleOnlyKeys.add(modelKey);
+      return embedGoogleBatchOneByOne(batch, cfg, timeoutMs, false);
+    }
+    const redacted = cfg.apiKey ? text.replaceAll(cfg.apiKey, "[redacted]") : text;
+    throw new Error(`Embeddings request failed: HTTP ${res.status} ${redacted.slice(0, 240)}`);
+  }
+
+  const payload = (await res.json()) as {
+    embeddings?: Array<{ values?: unknown }>;
+  };
+  const rows = payload.embeddings ?? [];
+  if (!Array.isArray(rows) || rows.length !== batch.length) {
+    throw new Error(
+      `Embeddings endpoint returned ${rows.length} vectors for ${batch.length} inputs`,
+    );
+  }
+  return rows.map((row) => assertValidVector(row.values));
+}
+
 export async function embedTexts(
   texts: string[],
   cfg: EmbeddingsConfig,
   { batchSize = 64, timeoutMs = 30_000 } = {},
 ): Promise<number[][]> {
+  if (isGoogleEmbeddingUrl(cfg.url)) {
+    const vectors: number[][] = [];
+    for (let i = 0; i < texts.length; i += batchSize) {
+      const batch = texts.slice(i, i + batchSize);
+      vectors.push(...(await embedGoogleBatch(batch, cfg, timeoutMs)));
+    }
+    return vectors;
+  }
+
   const url = normalizeEmbeddingsEndpoint(cfg.url);
   const vectors: number[][] = [];
   for (let i = 0; i < texts.length; i += batchSize) {
@@ -161,14 +330,7 @@ export async function embedTexts(
       );
     }
     for (const row of rows) {
-      if (
-        !Array.isArray(row.embedding) ||
-        row.embedding.length === 0 ||
-        !row.embedding.every((n) => typeof n === "number" && Number.isFinite(n))
-      ) {
-        throw new Error("Invalid embedding vector returned by upstream endpoint");
-      }
-      vectors.push(row.embedding as number[]);
+      vectors.push(assertValidVector(row.embedding));
     }
   }
   return vectors;

@@ -44,7 +44,10 @@ export interface EmbeddingsConfig {
   dimensions?: number;
 }
 
+export type EmbeddingsMode = "inherit" | "custom" | "disabled";
+
 export interface KbConfig {
+  embeddingsMode: EmbeddingsMode;
   embeddings: EmbeddingsConfig | null;
   chunking: {
     targetChars: number;
@@ -59,6 +62,9 @@ export interface KbConfig {
 }
 
 export interface PublicKbConfig {
+  embeddingsMode: EmbeddingsMode;
+  embeddingsSource: "env" | "custom" | "disabled";
+  hasEnvEmbeddings: boolean;
   embeddings: {
     url: string;
     hasApiKey: boolean;

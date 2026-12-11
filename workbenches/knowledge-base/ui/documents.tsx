@@ -251,6 +251,17 @@ export function DocumentsView({
                     {ver.chunkCount} {zh ? "片段" : "chunks"} ·{" "}
                     {new Date(ver.createdAt).toLocaleString()}
                   </summary>
+                  {ver.originalHash && (
+                    <div style={{ marginTop: "6px" }}>
+                      <a
+                        className="kb-link"
+                        href={`../api/collections/${encodeURIComponent(collectionId)}/files/${ver.originalHash}`}
+                        download
+                      >
+                        {zh ? "下载该版本原文件" : "Download version original"}
+                      </a>
+                    </div>
+                  )}
                   {ver.text && <pre className="kb-excerpt">{ver.text}</pre>}
                 </details>
               ))}

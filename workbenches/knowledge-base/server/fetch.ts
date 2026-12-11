@@ -1,4 +1,7 @@
-import { lookup } from "node:dns/promises";
+import { lookup as dnsLookup } from "node:dns/promises";
+import type { LookupAddress } from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
@@ -18,32 +21,90 @@ const NAMED_ENTITIES: Record<string, string> = {
   copy: "©",
 };
 
-function isPrivateIp(ip: string): boolean {
-  const family = net.isIP(ip);
+export type DnsLookupAll = (hostname: string) => Promise<LookupAddress[]>;
+
+function isPrivateIpv4Parts(a: number, b: number, c: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast & reserved/broadcast
+  return false;
+}
+
+export function isPrivateIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const family = net.isIP(clean);
   if (family === 4) {
-    const parts = ip.split(".").map((part) => Number.parseInt(part, 10));
-    const [a, b] = parts;
-    if (a === undefined || b === undefined) return true;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
+    const parts = clean.split(".").map((part) => Number.parseInt(part, 10));
+    const [a, b, c] = parts;
+    if (a === undefined || b === undefined || c === undefined) return true;
+    return isPrivateIpv4Parts(a, b, c);
   }
   if (family === 6) {
-    const lower = ip.toLowerCase();
+    const lower = clean.toLowerCase();
     if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true;
     if (lower.startsWith("::ffff:")) {
-      return isPrivateIp(lower.slice("::ffff:".length));
+      const tail = lower.slice("::ffff:".length);
+      if (net.isIP(tail) === 4) return isPrivateIp(tail);
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexPair) {
+        const hi = Number.parseInt(hexPair[1]!, 16);
+        const lo = Number.parseInt(hexPair[2]!, 16);
+        return isPrivateIpv4Parts((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff);
+      }
+      return true;
     }
+    if (/^(?:fc|fd)/i.test(lower)) return true; // ULA fc00::/7
+    if (/^fe[89ab]/i.test(lower)) return true; // link-local fe80::/10
+    if (/^fec0:/i.test(lower)) return true; // deprecated site-local
+    if (lower.startsWith("ff")) return true; // multicast ff00::/8
+    if (lower.startsWith("100:")) return true; // discard-only 100::/64
+    if (lower.startsWith("2001:db8:")) return true; // documentation
+    if (lower.startsWith("2001:0:")) return true; // Teredo
+    if (lower.startsWith("64:ff9b:")) return true; // NAT64
     return false;
   }
   return true;
 }
 
-export async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
+const defaultLookupAll: DnsLookupAll = (hostname) => dnsLookup(hostname, { all: true });
+
+export async function resolvePublicAddresses(
+  hostname: string,
+  lookupAll: DnsLookupAll = defaultLookupAll,
+): Promise<LookupAddress[]> {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Refusing local or internal hostname");
+  }
+  const ipFamily = net.isIP(host);
+  if (ipFamily !== 0) {
+    if (isPrivateIp(host)) throw new Error("Refusing private or loopback IP address");
+    return [{ address: host, family: ipFamily }];
+  }
+  const resolved = await lookupAll(host);
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error(`Unable to resolve host: ${host}`);
+  }
+  for (const entry of resolved) {
+    if (isPrivateIp(entry.address)) {
+      throw new Error("Refusing URL resolving to a private or loopback IP address");
+    }
+  }
+  return resolved;
+}
+
+export async function validatePublicHttpUrl(
+  rawUrl: string,
+  lookupAll: DnsLookupAll = defaultLookupAll,
+): Promise<{ url: URL; addresses: LookupAddress[] }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -53,23 +114,123 @@ export async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Only http:// and https:// URLs are supported");
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
-    throw new Error("Refusing local or internal hostname");
-  }
-  if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new Error("Refusing private or loopback IP address");
-    return parsed;
-  }
-  const resolved = await lookup(host, { all: true });
-  if (resolved.length === 0) throw new Error(`Unable to resolve host: ${host}`);
-  for (const entry of resolved) {
-    if (isPrivateIp(entry.address)) {
-      throw new Error("Refusing URL resolving to a private or loopback IP address");
-    }
-  }
-  return parsed;
+  const addresses = await resolvePublicAddresses(parsed.hostname, lookupAll);
+  return { url: parsed, addresses };
 }
+
+/**
+ * Socket-level lookup hook for node:http / node:https: guarantees the actual TCP connection
+ * only ever connects to addresses validated as public at connection time (preventing DNS rebinding).
+ */
+export function createPublicSocketLookup(
+  lookupAll: DnsLookupAll = defaultLookupAll,
+): http.RequestOptions["lookup"] {
+  return ((
+    hostname: string,
+    options: { all?: boolean } | ((err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    const callback = typeof options === "function" ? options : cb!;
+    const wantAll = typeof options === "object" && options !== null && options.all === true;
+    resolvePublicAddresses(hostname, lookupAll).then(
+      (addresses) => {
+        if (wantAll) {
+          callback(null, addresses);
+        } else {
+          const first = addresses[0]!;
+          callback(null, first.address, first.family);
+        }
+      },
+      (err: unknown) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        callback(error as NodeJS.ErrnoException, wantAll ? [] : "", 4);
+      },
+    );
+  }) as http.RequestOptions["lookup"];
+}
+
+export interface HttpResponseData {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
+export type PinnedTransport = (
+  url: URL,
+  options: {
+    headers: Record<string, string>;
+    timeoutMs: number;
+    maxBytes: number;
+    lookupAll: DnsLookupAll;
+  },
+) => Promise<HttpResponseData>;
+
+export const defaultPinnedTransport: PinnedTransport = (
+  url,
+  { headers, timeoutMs, maxBytes, lookupAll },
+) =>
+  new Promise((resolve, reject) => {
+    const mod = url.protocol === "https:" ? https : http;
+    let settled = false;
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const req = mod.request(
+      url,
+      {
+        method: "GET",
+        headers,
+        timeout: timeoutMs,
+        lookup: createPublicSocketLookup(lookupAll),
+        ...(url.protocol === "https:"
+          ? { servername: url.hostname.replace(/^\[|\]$/g, "") }
+          : {}),
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const outHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (typeof v === "string") outHeaders[k.toLowerCase()] = v;
+          else if (Array.isArray(v) && v.length > 0) outHeaders[k.toLowerCase()] = v.join(", ");
+        }
+        if (status >= 300 && status < 400) {
+          res.resume();
+          if (!settled) {
+            settled = true;
+            resolve({ status, headers: outHeaders, body: Buffer.alloc(0) });
+          }
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            req.destroy();
+            finishErr(new Error("Web page exceeds 5 MB limit"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (!settled) {
+            settled = true;
+            resolve({ status, headers: outHeaders, body: Buffer.concat(chunks) });
+          }
+        });
+        res.on("error", finishErr);
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", finishErr);
+    req.end();
+  });
 
 export function decodeHtmlEntities(input: string): string {
   return input.replace(/&([a-zA-Z0-9#xX]+);/g, (whole, entity: string) => {
@@ -154,35 +315,52 @@ export function htmlToMarkdown(html: string, fallbackTitle = ""): { title: strin
 
 export async function fetchWebSource(
   rawUrl: string,
+  deps: {
+    lookupAll?: DnsLookupAll;
+    transport?: PinnedTransport;
+    maxRedirects?: number;
+  } = {},
 ): Promise<{ url: string; title: string; markdown: string; fetchedAt: string; kind: "web" }> {
-  let currentUrl = (await validatePublicHttpUrl(rawUrl)).toString();
-  let response: Response | null = null;
+  const lookupAll = deps.lookupAll ?? defaultLookupAll;
+  const transport = deps.transport ?? defaultPinnedTransport;
+  const maxRedirects = deps.maxRedirects ?? MAX_REDIRECTS;
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    response = await fetch(currentUrl, {
-      redirect: "manual",
+  let current = (await validatePublicHttpUrl(rawUrl, lookupAll)).url;
+  let response: HttpResponseData | null = null;
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    response = await transport(current, {
       headers: {
-        "user-agent": "PenguinKnowledgeBase/0.1 (+https://github.com/Huaer02/knowledge-base)",
+        "user-agent": "PenguinKnowledgeBase/0.1 (+https://github.com/Huaer02/penguin-knowledge-base)",
         accept: "text/html,text/plain,text/markdown,application/xhtml+xml;q=0.9,*/*;q=0.1",
       },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      timeoutMs: FETCH_TIMEOUT_MS,
+      maxBytes: MAX_HTML_BYTES,
+      lookupAll,
     });
+
     if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location) break;
-      const next = new URL(location, currentUrl).toString();
-      currentUrl = (await validatePublicHttpUrl(next)).toString();
+      const location = response.headers.location;
+      if (!location) {
+        throw new Error(`HTTP ${response.status} redirect missing Location header`);
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`Too many redirects (exceeded ${maxRedirects})`);
+      }
+      const next = new URL(location, current).toString();
+      current = (await validatePublicHttpUrl(next, lookupAll)).url;
       continue;
     }
     break;
   }
 
+  const finalUrl = current.toString();
   if (!response) throw new Error("Failed to fetch URL");
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} fetching ${currentUrl}`);
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(`HTTP ${response.status} fetching ${finalUrl}`);
   }
 
-  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const contentType = (response.headers["content-type"] ?? "").toLowerCase();
   if (
     contentType &&
     !contentType.includes("text/") &&
@@ -193,45 +371,26 @@ export async function fetchWebSource(
     throw new Error(`Unsupported web content-type: ${contentType}`);
   }
 
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Empty response body");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > MAX_HTML_BYTES) {
-        await reader.cancel();
-        throw new Error("Web page exceeds 5 MB limit");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const rawText = Buffer.concat(chunks).toString("utf8");
+  const rawText = response.body.toString("utf8");
   const fetchedAt = new Date().toISOString();
   if (contentType.includes("text/plain") || contentType.includes("text/markdown")) {
     const firstHeading = /^#\s+(.+)$/m.exec(rawText)?.[1]?.trim();
     return {
-      url: currentUrl,
-      title: firstHeading || new URL(currentUrl).hostname,
+      url: finalUrl,
+      title: firstHeading || current.hostname,
       markdown: rawText.trim(),
       fetchedAt,
       kind: "web",
     };
   }
 
-  const { title, markdown } = htmlToMarkdown(rawText, new URL(currentUrl).hostname);
+  const { title, markdown } = htmlToMarkdown(rawText, current.hostname);
   if (!markdown.trim()) {
     throw new Error("No readable text extracted from web page");
   }
   return {
-    url: currentUrl,
-    title: title || currentUrl,
+    url: finalUrl,
+    title: title || finalUrl,
     markdown,
     fetchedAt,
     kind: "web",

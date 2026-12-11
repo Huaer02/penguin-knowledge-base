@@ -335,11 +335,35 @@ export function SettingsModal({
   const [accTurns, setAccTurns] = useState("30");
   const [accCol, setAccCol] = useState("default");
   const [busy, setBusy] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
   const [error, setError] = useState("");
+  const [restoreNotice, setRestoreNotice] = useState("");
+  const [rebuildSummary, setRebuildSummary] = useState("");
   const restoreInputRef = useRef<HTMLInputElement>(null);
+  const wasOpenRef = useRef(false);
+
+  const normalizeEndpoint = (u: string) => {
+    const clean = u.trim().replace(/\/+$/, "");
+    if (!clean) return "";
+    if (
+      /\/api\/google(?:\/|$)/i.test(clean) ||
+      /generativelanguage\.googleapis\.com/i.test(clean) ||
+      /:(batchEmbedContents|embedContent)$/i.test(clean)
+    ) {
+      return clean
+        .replace(/\/v1beta\/models(?:\/[^/]+)?(?::(?:batchEmbedContents|embedContent))?$/i, "")
+        .replace(/\/+$/, "");
+    }
+    return /\/embeddings$/i.test(clean) ? clean : `${clean}/embeddings`;
+  };
 
   useEffect(() => {
-    if (!open || !config) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current || !config) return;
+    wasOpenRef.current = true;
     setEmbUrl(config.embeddings?.url ?? "");
     setEmbModel(config.embeddings?.model ?? "");
     setEmbKey(config.embeddings?.hasApiKey ? "__KEEP__" : "");
@@ -351,33 +375,78 @@ export function SettingsModal({
     setAccTurns(String(config.accumulation.turnsThreshold));
     setAccCol(config.accumulation.defaultCollectionId);
     setError("");
+    setRestoreNotice("");
+    setRebuildSummary("");
   }, [open, config]);
+
+  function handleUrlChange(nextUrl: string) {
+    setEmbUrl(nextUrl);
+    if (
+      config?.embeddings &&
+      embKey === "__KEEP__" &&
+      normalizeEndpoint(nextUrl) !== normalizeEndpoint(config.embeddings.url)
+    ) {
+      setEmbKey("");
+    }
+  }
+
+  async function inheritEnvEmbeddings() {
+    setBusy(true);
+    setError("");
+    try {
+      await apiJson("/config", "PUT", { embeddingsMode: "inherit" });
+      await onSaved();
+      onNotify(zh ? "已恢复继承宿主环境变量配置" : "Inherited host environment embeddings");
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function persistSettings() {
+    const hasEmb = Boolean(embUrl.trim() || embModel.trim());
+    const unchangedEnv =
+      hasEmb &&
+      config?.embeddingsSource === "env" &&
+      config.embeddings &&
+      normalizeEndpoint(embUrl) === normalizeEndpoint(config.embeddings.url) &&
+      embModel.trim() === config.embeddings.model &&
+      (embDims.trim() ? Number.parseInt(embDims, 10) : undefined) === config.embeddings.dimensions &&
+      embKey === "__KEEP__";
+
+    await apiJson("/config", "PUT", {
+      ...(unchangedEnv
+        ? { embeddingsMode: "inherit" }
+        : {
+            embeddings: hasEmb
+              ? {
+                  url: embUrl.trim(),
+                  model: embModel.trim(),
+                  apiKey: embKey.trim(),
+                  ...(embDims.trim() ? { dimensions: Number.parseInt(embDims, 10) } : {}),
+                }
+              : null,
+          }),
+      chunking: {
+        targetChars: Number.parseInt(targetChars, 10) || 1200,
+        overlapChars: Number.parseInt(overlapChars, 10) || 150,
+      },
+      accumulation: {
+        enabled: accEnabled,
+        mode: accMode,
+        turnsThreshold: Number.parseInt(accTurns, 10) || 30,
+        defaultCollectionId: accCol,
+      },
+    });
+  }
 
   async function saveSettings() {
     setBusy(true);
     setError("");
     try {
-      const hasEmb = Boolean(embUrl.trim() || embModel.trim());
-      await apiJson("/config", "PUT", {
-        embeddings: hasEmb
-          ? {
-              url: embUrl.trim(),
-              model: embModel.trim(),
-              apiKey: embKey.trim(),
-              ...(embDims.trim() ? { dimensions: Number.parseInt(embDims, 10) } : {}),
-            }
-          : null,
-        chunking: {
-          targetChars: Number.parseInt(targetChars, 10) || 1200,
-          overlapChars: Number.parseInt(overlapChars, 10) || 150,
-        },
-        accumulation: {
-          enabled: accEnabled,
-          mode: accMode,
-          turnsThreshold: Number.parseInt(accTurns, 10) || 30,
-          defaultCollectionId: accCol,
-        },
-      });
+      await persistSettings();
       await onSaved();
       onNotify(zh ? "设置已保存并热生效" : "Settings saved");
       onClose();
@@ -391,21 +460,32 @@ export function SettingsModal({
   async function rebuildVectors() {
     if (!activeCollection) return;
     setBusy(true);
+    setRebuilding(true);
     setError("");
+    setRebuildSummary("");
     try {
-      const res = await apiJson<{ processed: number; updated: number; failed: number }>(
-        `/collections/${encodeURIComponent(activeCollection.id)}/rebuild-vectors`,
-        "POST",
-      );
+      await persistSettings();
+      const res = await apiJson<{
+        processed: number;
+        updated: number;
+        failed: number;
+        errors?: Array<{ sourceId: string; title: string; error: string }>;
+      }>(`/collections/${encodeURIComponent(activeCollection.id)}/rebuild-vectors`, "POST");
       await onSaved();
-      onNotify(
-        zh
-          ? `向量重建完成：更新 ${res.updated} 篇，失败 ${res.failed} 篇`
-          : `Rebuilt vectors: ${res.updated} updated, ${res.failed} failed`,
-      );
+      const msg = zh
+        ? `向量重建完成：共处理 ${res.processed} 篇，成功 ${res.updated} 篇，失败 ${res.failed} 篇`
+        : `Rebuilt vectors: ${res.processed} processed, ${res.updated} updated, ${res.failed} failed`;
+      if (res.failed > 0 && res.errors && res.errors.length > 0) {
+        setError(`${msg}（${res.errors[0]!.title}: ${res.errors[0]!.error}）`);
+      } else {
+        setRebuildSummary(msg);
+        setRestoreNotice("");
+      }
+      onNotify(msg);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setRebuilding(false);
       setBusy(false);
     }
   }
@@ -431,19 +511,34 @@ export function SettingsModal({
     if (!file) return;
     setBusy(true);
     setError("");
+    setRestoreNotice("");
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
       const res = await apiJson<{
-        restored: { collections: number; sources: number; versions: number; candidates: number };
+        restored: {
+          collections: number;
+          sources: number;
+          versions: number;
+          candidates: number;
+          originals: number;
+          needsVectorRebuild: boolean;
+        };
       }>("/restore", "POST", parsed);
       await onSaved();
-      onNotify(
-        zh
-          ? `已恢复备份（${res.restored.collections} 个集合、${res.restored.sources} 份资料、${res.restored.versions} 个版本）`
-          : `Restored backup (${res.restored.collections} collections, ${res.restored.sources} sources)`,
-      );
-      onClose();
+      const summary = zh
+        ? `已恢复备份（${res.restored.collections} 个集合、${res.restored.sources} 份资料、${res.restored.versions} 个版本、${res.restored.originals} 份原文件）`
+        : `Restored backup (${res.restored.collections} collections, ${res.restored.sources} sources, ${res.restored.originals} originals)`;
+      if (res.restored.needsVectorRebuild) {
+        const rebuildMsg = zh
+          ? `${summary}。备份不包含向量索引，混合检索将先降级为 BM25，请点击「为当前集合重建向量」恢复语义检索。`
+          : `${summary}. Backup excludes embedding vectors; click "Rebuild vectors for collection" to restore hybrid search.`;
+        setRestoreNotice(rebuildMsg);
+        onNotify(rebuildMsg);
+      } else {
+        onNotify(summary);
+        onClose();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -497,14 +592,35 @@ export function SettingsModal({
           </div>
         )}
 
+        {restoreNotice && (
+          <div className="kb-warn-banner" role="status">
+            <span>{restoreNotice}</span>
+          </div>
+        )}
+
         <h3 className="kb-section-title">
           {zh ? "Embedding 向量模型（可选，留空仅用 BM25）" : "Embeddings (Optional, BM25 fallback)"}
         </h3>
+        {config && (
+          <p className="kb-muted">
+            {config.embeddingsSource === "env"
+              ? zh
+                ? "当前继承宿主环境变量（KB_EMBEDDINGS_*）；清空下方地址和模型并保存将显式关闭 Embedding 并仅用 BM25。"
+                : "Currently inheriting host environment variables (KB_EMBEDDINGS_*); clearing URL and model explicitly disables embeddings (BM25 only)."
+              : config.embeddingsSource === "custom"
+                ? zh
+                  ? "当前使用自定义 Embedding 配置；更改服务地址时需重新输入 API Key。"
+                  : "Using custom Embedding configuration; changing the endpoint URL requires re-entering the API key."
+                : zh
+                  ? "当前已关闭 Embedding（仅使用本地 BM25 检索）。"
+                  : "Embeddings disabled (using local BM25 retrieval only)."}
+          </p>
+        )}
         <Input
-          label="Endpoint URL (OpenAI-compatible)"
+          label={zh ? "Endpoint URL（OpenAI /v1 或 Google /api/google）" : "Endpoint URL (OpenAI /v1 or Google /api/google)"}
           value={embUrl}
-          onChange={(e) => setEmbUrl(e.target.value)}
-          placeholder="https://api.openai.com/v1"
+          onChange={(e) => handleUrlChange(e.target.value)}
+          placeholder="https://go.penguin.ooo/api/google"
         />
         <div className="kb-row">
           <div className="kb-grow">
@@ -526,20 +642,69 @@ export function SettingsModal({
         </div>
         <Input
           label={
-            config?.embeddings?.hasApiKey
+            embKey === "__KEEP__" && config?.embeddings?.hasApiKey
               ? `API Key (${config.embeddings.apiKeyPreview})`
               : "API Key"
           }
           type="password"
           value={embKey}
           onChange={(e) => setEmbKey(e.target.value)}
-          placeholder="sk-..."
+          placeholder={
+            config?.embeddings &&
+            normalizeEndpoint(embUrl) !== normalizeEndpoint(config.embeddings.url)
+              ? zh
+                ? "服务地址已变更，请输入新服务的 API Key"
+                : "Endpoint changed; enter API key for new service"
+              : "sk-..."
+          }
         />
         <div className="kb-row">
-          <Button variant="secondary" size="sm" disabled={busy || !activeCollection} onClick={() => void rebuildVectors()}>
-            {zh ? "为当前集合重建向量" : "Rebuild vectors for collection"}
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={rebuilding}
+            disabled={busy || !activeCollection}
+            onClick={() => void rebuildVectors()}
+          >
+            {rebuilding
+              ? zh
+                ? "正在重建当前集合向量…"
+                : "Rebuilding vectors…"
+              : zh
+                ? "为当前集合重建向量"
+                : "Rebuild vectors for collection"}
           </Button>
+          {(embUrl || embModel || embKey) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setEmbUrl("");
+                setEmbModel("");
+                setEmbKey("");
+                setEmbDims("");
+              }}
+            >
+              {zh ? "清空（仅用 BM25）" : "Clear (BM25 only)"}
+            </Button>
+          )}
+          {config?.hasEnvEmbeddings && config.embeddingsSource === "disabled" && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy}
+              onClick={() => void inheritEnvEmbeddings()}
+            >
+              {zh ? "恢复继承环境变量" : "Use host env"}
+            </Button>
+          )}
         </div>
+        {rebuildSummary && (
+          <p className="kb-muted" role="status">
+            {rebuildSummary}
+          </p>
+        )}
 
         <hr className="kb-divider" />
         <h3 className="kb-section-title">{zh ? "切分与轨迹自动沉淀" : "Chunking & Stop-Hook Accumulation"}</h3>

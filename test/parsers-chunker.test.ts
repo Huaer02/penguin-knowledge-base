@@ -1,3 +1,4 @@
+import http from "node:http";
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
@@ -6,7 +7,13 @@ import {
   chunkTextDocument,
   inferKindFromFilename,
 } from "../workbenches/knowledge-base/server/chunker.js";
-import { htmlToMarkdown, validatePublicHttpUrl } from "../workbenches/knowledge-base/server/fetch.js";
+import {
+  createPublicSocketLookup,
+  fetchWebSource,
+  htmlToMarkdown,
+  isPrivateIp,
+  validatePublicHttpUrl,
+} from "../workbenches/knowledge-base/server/fetch.js";
 import { extractPdfText } from "../workbenches/knowledge-base/server/pdf.js";
 
 function buildMinimalPdf(pageTexts: string[], compressed = false): Uint8Array {
@@ -130,6 +137,110 @@ describe("multi-source parsers and chunkers", () => {
     await expect(validatePublicHttpUrl("http://127.0.0.1:7368/secret")).rejects.toThrow(/Refusing/);
     await expect(validatePublicHttpUrl("http://169.254.169.254/latest")).rejects.toThrow(/Refusing/);
     await expect(validatePublicHttpUrl("file:///etc/passwd")).rejects.toThrow(/http/);
+    expect(isPrivateIp("::ffff:7f00:1")).toBe(true);
+    expect(isPrivateIp("100.64.0.1")).toBe(true);
+    expect(isPrivateIp("fe80::1")).toBe(true);
+    expect(isPrivateIp("93.184.216.34")).toBe(false);
+  });
+
+  it("enforces public IP checks at the connection layer across initial requests and redirects", async () => {
+    let privateServerHits = 0;
+    const privateServer = http.createServer((_req, res) => {
+      privateServerHits += 1;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("internal secret");
+    });
+    await new Promise<void>((resolve) => privateServer.listen(0, "127.0.0.1", () => resolve()));
+    const port = (privateServer.address() as { port: number }).port;
+
+    try {
+      // 1. Hostname resolving to loopback is blocked before opening socket
+      await expect(
+        fetchWebSource(`http://internal.example:${port}/secret`, {
+          lookupAll: async () => [{ address: "127.0.0.1", family: 4 }],
+        }),
+      ).rejects.toThrow(/Refusing/);
+      expect(privateServerHits).toBe(0);
+
+      // 2. DNS rebinding: initial validation sees public IP, socket connect sees 127.0.0.1 -> blocked!
+      let lookupCalls = 0;
+      await expect(
+        fetchWebSource(`http://rebind.example:${port}/secret`, {
+          lookupAll: async () => {
+            lookupCalls += 1;
+            return lookupCalls === 1
+              ? [{ address: "93.184.216.34", family: 4 }]
+              : [{ address: "127.0.0.1", family: 4 }];
+          },
+        }),
+      ).rejects.toThrow(/Refusing/);
+      expect(privateServerHits).toBe(0);
+
+      // Direct socket lookup helper check (both single and all:true)
+      const sockLookup = createPublicSocketLookup(async () => [
+        { address: "10.0.0.5", family: 4 },
+      ])!;
+      await new Promise<void>((resolve) => {
+        sockLookup("rebind.example", { all: true } as never, (err) => {
+          expect(err?.message).toMatch(/Refusing/);
+          resolve();
+        });
+      });
+
+      // 3. Redirect to loopback IP literal or domain resolving to private IP is blocked before connecting
+      await expect(
+        fetchWebSource("https://public.example/start", {
+          lookupAll: async (host) =>
+            host === "public.example"
+              ? [{ address: "93.184.216.34", family: 4 }]
+              : [{ address: "10.1.2.3", family: 4 }],
+          transport: async () => ({
+            status: 302,
+            headers: { location: `http://127.0.0.1:${port}/admin` },
+            body: Buffer.alloc(0),
+          }),
+        }),
+      ).rejects.toThrow(/Refusing/);
+      expect(privateServerHits).toBe(0);
+
+      await expect(
+        fetchWebSource("https://public.example/start", {
+          lookupAll: async (host) =>
+            host === "public.example"
+              ? [{ address: "93.184.216.34", family: 4 }]
+              : [{ address: "192.168.1.10", family: 4 }],
+          transport: async () => ({
+            status: 302,
+            headers: { location: "https://sneaky-internal.example/admin" },
+            body: Buffer.alloc(0),
+          }),
+        }),
+      ).rejects.toThrow(/Refusing/);
+
+      // 4. Valid public-to-public redirect succeeds and preserves final URL
+      const ok = await fetchWebSource("https://a.example/old", {
+        lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+        transport: async (url) => {
+          if (url.hostname === "a.example") {
+            return {
+              status: 302,
+              headers: { location: "https://b.example/final" },
+              body: Buffer.alloc(0),
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+            body: Buffer.from("<html><head><title>Final Page</title></head><body><p>Hello world</p></body></html>"),
+          };
+        },
+      });
+      expect(ok.url).toBe("https://b.example/final");
+      expect(ok.title).toBe("Final Page");
+      expect(ok.markdown).toContain("Hello world");
+    } finally {
+      await new Promise<void>((resolve) => privateServer.close(() => resolve()));
+    }
   });
 
   it("extracts text and page locators from FlateDecode PDFs and rejects invalid PDFs", async () => {

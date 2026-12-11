@@ -121,6 +121,9 @@ export interface CandidateRecord {
 }
 
 export interface PublicKbConfig {
+  embeddingsMode: "inherit" | "custom" | "disabled";
+  embeddingsSource: "env" | "custom" | "disabled";
+  hasEnvEmbeddings: boolean;
   embeddings: {
     url: string;
     hasApiKey: boolean;

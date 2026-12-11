@@ -1,6 +1,6 @@
 {
   "name": "@huaer02/knowledge-base",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "description": "Agent-owned knowledge base plugin: multi-source ingestion (Markdown, code, web URLs, PDF), hybrid BM25 + embedding retrieval, inline versioned citations, and automatic Stop-hook knowledge accumulation.",
   "keywords": [

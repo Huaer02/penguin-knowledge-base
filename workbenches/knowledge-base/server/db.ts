@@ -15,6 +15,7 @@ import {
   cosine,
   embeddingModelKey,
   embedTexts,
+  normalizeEmbeddingsEndpoint,
   rrfFuse,
   scoreBm25,
   serializeInvertedIndex,
@@ -26,6 +27,7 @@ import type {
   ChunkRecord,
   CollectionRecord,
   EmbeddingsConfig,
+  EmbeddingsMode,
   EvidenceHit,
   IngestInput,
   KbConfig,
@@ -43,6 +45,7 @@ const MAX_TEXT_CHARS = 2_000_000;
 const DEFAULT_COLLECTION_ID = "default";
 
 const DEFAULT_CONFIG: KbConfig = {
+  embeddingsMode: "inherit",
   embeddings: null,
   chunking: { targetChars: 1200, overlapChars: 150 },
   accumulation: {
@@ -271,30 +274,58 @@ export class KnowledgeStore {
     fs.renameSync(tmp, this.configPath);
   }
 
-  readConfig(): KbConfig {
+  #readConfigState(): {
+    config: KbConfig;
+    embeddingsSource: "env" | "custom" | "disabled";
+    hasEnvEmbeddings: boolean;
+  } {
     let raw: Partial<KbConfig> = {};
     try {
       raw = JSON.parse(fs.readFileSync(this.configPath, "utf8")) as Partial<KbConfig>;
     } catch {
       raw = {};
     }
-    const emb =
+    const envEmb = envFallbackEmbeddings();
+    const hasValidCustom = Boolean(
       raw.embeddings &&
-      typeof raw.embeddings.url === "string" &&
-      typeof raw.embeddings.apiKey === "string" &&
-      typeof raw.embeddings.model === "string" &&
-      raw.embeddings.url.trim() &&
-      raw.embeddings.apiKey.trim() &&
-      raw.embeddings.model.trim()
-        ? {
-            url: raw.embeddings.url.trim(),
-            apiKey: raw.embeddings.apiKey.trim(),
-            model: raw.embeddings.model.trim(),
-            ...(typeof raw.embeddings.dimensions === "number" && raw.embeddings.dimensions > 0
-              ? { dimensions: Math.floor(raw.embeddings.dimensions) }
-              : {}),
-          }
-        : envFallbackEmbeddings();
+        typeof raw.embeddings.url === "string" &&
+        typeof raw.embeddings.apiKey === "string" &&
+        typeof raw.embeddings.model === "string" &&
+        raw.embeddings.url.trim() &&
+        raw.embeddings.apiKey.trim() &&
+        raw.embeddings.model.trim(),
+    );
+
+    const rawMode = raw.embeddingsMode;
+    let embeddingsMode: EmbeddingsMode;
+    if (rawMode === "disabled" || rawMode === "custom" || rawMode === "inherit") {
+      embeddingsMode = rawMode;
+    } else {
+      embeddingsMode = hasValidCustom ? "custom" : "inherit";
+    }
+
+    let emb: EmbeddingsConfig | null = null;
+    let embeddingsSource: "env" | "custom" | "disabled" = "disabled";
+    if (embeddingsMode === "disabled") {
+      emb = null;
+      embeddingsSource = "disabled";
+    } else if (embeddingsMode === "custom" && hasValidCustom && raw.embeddings) {
+      emb = {
+        url: raw.embeddings.url.trim(),
+        apiKey: raw.embeddings.apiKey.trim(),
+        model: raw.embeddings.model.trim(),
+        ...(typeof raw.embeddings.dimensions === "number" && raw.embeddings.dimensions > 0
+          ? { dimensions: Math.floor(raw.embeddings.dimensions) }
+          : {}),
+      };
+      embeddingsSource = "custom";
+    } else if (embeddingsMode === "inherit" && envEmb) {
+      emb = envEmb;
+      embeddingsSource = "env";
+    } else {
+      emb = null;
+      embeddingsSource = "disabled";
+    }
 
     const targetChars =
       typeof raw.chunking?.targetChars === "number" &&
@@ -310,35 +341,48 @@ export class KnowledgeStore {
         : DEFAULT_CONFIG.chunking.overlapChars;
 
     return {
-      embeddings: emb,
-      chunking: { targetChars, overlapChars },
-      accumulation: {
-        enabled:
-          typeof raw.accumulation?.enabled === "boolean"
-            ? raw.accumulation.enabled
-            : DEFAULT_CONFIG.accumulation.enabled,
-        mode:
-          raw.accumulation?.mode === "review" || raw.accumulation?.mode === "auto"
-            ? raw.accumulation.mode
-            : DEFAULT_CONFIG.accumulation.mode,
-        turnsThreshold:
-          typeof raw.accumulation?.turnsThreshold === "number" &&
-          raw.accumulation.turnsThreshold >= 1 &&
-          raw.accumulation.turnsThreshold <= 500
-            ? Math.floor(raw.accumulation.turnsThreshold)
-            : DEFAULT_CONFIG.accumulation.turnsThreshold,
-        defaultCollectionId:
-          typeof raw.accumulation?.defaultCollectionId === "string" &&
-          raw.accumulation.defaultCollectionId.trim()
-            ? raw.accumulation.defaultCollectionId.trim()
-            : DEFAULT_COLLECTION_ID,
+      config: {
+        embeddingsMode,
+        embeddings: emb,
+        chunking: { targetChars, overlapChars },
+        accumulation: {
+          enabled:
+            typeof raw.accumulation?.enabled === "boolean"
+              ? raw.accumulation.enabled
+              : DEFAULT_CONFIG.accumulation.enabled,
+          mode:
+            raw.accumulation?.mode === "review" || raw.accumulation?.mode === "auto"
+              ? raw.accumulation.mode
+              : DEFAULT_CONFIG.accumulation.mode,
+          turnsThreshold:
+            typeof raw.accumulation?.turnsThreshold === "number" &&
+            raw.accumulation.turnsThreshold >= 1 &&
+            raw.accumulation.turnsThreshold <= 500
+              ? Math.floor(raw.accumulation.turnsThreshold)
+              : DEFAULT_CONFIG.accumulation.turnsThreshold,
+          defaultCollectionId:
+            typeof raw.accumulation?.defaultCollectionId === "string" &&
+            raw.accumulation.defaultCollectionId.trim()
+              ? raw.accumulation.defaultCollectionId.trim()
+              : DEFAULT_COLLECTION_ID,
+        },
       },
+      embeddingsSource,
+      hasEnvEmbeddings: envEmb !== null,
     };
   }
 
+  readConfig(): KbConfig {
+    return this.#readConfigState().config;
+  }
+
   readPublicConfig(): PublicKbConfig {
-    const cfg = this.readConfig();
+    const state = this.#readConfigState();
+    const cfg = state.config;
     return {
+      embeddingsMode: cfg.embeddingsMode,
+      embeddingsSource: state.embeddingsSource,
+      hasEnvEmbeddings: state.hasEnvEmbeddings,
       embeddings: cfg.embeddings
         ? {
             url: cfg.embeddings.url,
@@ -354,6 +398,7 @@ export class KnowledgeStore {
   }
 
   updateConfig(patch: {
+    embeddingsMode?: EmbeddingsMode;
     embeddings?: {
       url: string;
       apiKey?: string;
@@ -363,23 +408,45 @@ export class KnowledgeStore {
     chunking?: Partial<KbConfig["chunking"]>;
     accumulation?: Partial<KbConfig["accumulation"]>;
   }): PublicKbConfig {
-    const current = this.readConfig();
-    let nextEmbeddings = current.embeddings;
-    if (patch.embeddings === null) {
-      nextEmbeddings = null;
+    const state = this.#readConfigState();
+    const current = state.config;
+    let nextMode: EmbeddingsMode = current.embeddingsMode;
+    let nextStoredEmbeddings: EmbeddingsConfig | null =
+      state.embeddingsSource === "custom" ? current.embeddings : null;
+
+    if (patch.embeddingsMode === "disabled" || patch.embeddings === null) {
+      nextMode = "disabled";
+      nextStoredEmbeddings = null;
+    } else if (patch.embeddingsMode === "inherit" && patch.embeddings === undefined) {
+      nextMode = "inherit";
+      nextStoredEmbeddings = null;
     } else if (patch.embeddings !== undefined) {
       const url = patch.embeddings.url.trim();
       const model = patch.embeddings.model.trim();
       const incomingKey = (patch.embeddings.apiKey ?? "").trim();
-      const apiKey =
-        incomingKey === "" || incomingKey === "__KEEP__"
-          ? (current.embeddings?.apiKey ?? "")
-          : incomingKey;
-      if (!url || !model || !apiKey) {
+      if (!url || !model) {
         throw new Error("Embeddings configuration requires url, model, and apiKey");
       }
+
+      const prevCustom = state.embeddingsSource === "custom" ? current.embeddings : null;
+      const sameEndpoint =
+        prevCustom !== null &&
+        normalizeEmbeddingsEndpoint(prevCustom.url) === normalizeEmbeddingsEndpoint(url);
+
+      let apiKey = "";
+      if (incomingKey !== "" && incomingKey !== "__KEEP__") {
+        apiKey = incomingKey;
+      } else if (sameEndpoint && prevCustom) {
+        apiKey = prevCustom.apiKey;
+      } else {
+        throw new Error(
+          "Embedding service changed or no stored key for this endpoint; an API key is required",
+        );
+      }
+
       const dims = patch.embeddings.dimensions;
-      nextEmbeddings = {
+      nextMode = "custom";
+      nextStoredEmbeddings = {
         url,
         apiKey,
         model,
@@ -406,7 +473,8 @@ export class KnowledgeStore {
     }
 
     const next: KbConfig = {
-      embeddings: nextEmbeddings,
+      embeddingsMode: nextMode,
+      embeddings: nextStoredEmbeddings,
       chunking: { targetChars: nextTarget, overlapChars: nextOverlap },
       accumulation: {
         enabled:
@@ -655,7 +723,15 @@ export class KnowledgeStore {
       .get(collectionId, hash) as { original_name?: string } | undefined;
     if (!row) throw new Error("Original file not found in collection");
     const target = assertNoSymlinkPath(this.originalsDir, [hash]);
-    const bytes = await fsp.readFile(target);
+    let bytes: Uint8Array;
+    try {
+      bytes = await fsp.readFile(target);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error("Original file not found on disk");
+      }
+      throw err;
+    }
     return { bytes, name: row.original_name || `${hash}.bin` };
   }
 
@@ -1606,18 +1682,43 @@ export class KnowledgeStore {
     sources: Array<Record<string, unknown>>;
     versions: Array<Record<string, unknown>>;
     candidates: Array<Record<string, unknown>>;
+    originals: Record<string, string>;
   } {
+    const versions = this.#db.prepare("SELECT * FROM versions").all() as Array<
+      Record<string, unknown>
+    >;
+    const originals: Record<string, string> = {};
+    for (const v of versions) {
+      const hash = v.original_hash ? String(v.original_hash) : "";
+      if (!/^[a-f0-9]{64}$/.test(hash) || hash in originals) continue;
+      const target = assertNoSymlinkPath(this.originalsDir, [hash]);
+      if (fs.existsSync(target)) {
+        originals[hash] = fs.readFileSync(target).toString("base64");
+      }
+    }
     return {
       format: 2,
       exportedAt: new Date().toISOString(),
-      collections: this.#db.prepare("SELECT * FROM collections").all() as Array<Record<string, unknown>>,
+      collections: this.#db.prepare("SELECT * FROM collections").all() as Array<
+        Record<string, unknown>
+      >,
       sources: this.#db.prepare("SELECT * FROM sources").all() as Array<Record<string, unknown>>,
-      versions: this.#db.prepare("SELECT * FROM versions").all() as Array<Record<string, unknown>>,
-      candidates: this.#db.prepare("SELECT * FROM candidates").all() as Array<Record<string, unknown>>,
+      versions,
+      candidates: this.#db.prepare("SELECT * FROM candidates").all() as Array<
+        Record<string, unknown>
+      >,
+      originals,
     };
   }
 
-  restoreBackup(snapshot: unknown): { collections: number; sources: number; versions: number; candidates: number } {
+  restoreBackup(snapshot: unknown): {
+    collections: number;
+    sources: number;
+    versions: number;
+    candidates: number;
+    originals: number;
+    needsVectorRebuild: boolean;
+  } {
     if (!snapshot || typeof snapshot !== "object") throw new Error("Invalid backup payload");
     const doc = snapshot as {
       format?: number;
@@ -1625,9 +1726,45 @@ export class KnowledgeStore {
       sources?: Array<Record<string, unknown>>;
       versions?: Array<Record<string, unknown>>;
       candidates?: Array<Record<string, unknown>>;
+      originals?: Record<string, unknown>;
     };
-    if (doc.format !== 2 || !Array.isArray(doc.collections) || !Array.isArray(doc.sources) || !Array.isArray(doc.versions)) {
+    if (
+      doc.format !== 2 ||
+      !Array.isArray(doc.collections) ||
+      !Array.isArray(doc.sources) ||
+      !Array.isArray(doc.versions)
+    ) {
       throw new Error("Unsupported backup format");
+    }
+
+    const decodedOriginals: Array<{ hash: string; bytes: Buffer }> = [];
+    if (doc.originals !== undefined) {
+      if (!doc.originals || typeof doc.originals !== "object" || Array.isArray(doc.originals)) {
+        throw new Error("Invalid backup originals map");
+      }
+      for (const [hash, rawB64] of Object.entries(doc.originals)) {
+        if (!/^[a-f0-9]{64}$/.test(hash)) {
+          throw new Error(`Invalid original file hash in backup: ${hash}`);
+        }
+        if (typeof rawB64 !== "string") {
+          throw new Error(`Invalid original file payload for ${hash}`);
+        }
+        const bytes = Buffer.from(rawB64, "base64");
+        const actual = createHash("sha256").update(bytes).digest("hex");
+        if (actual !== hash) {
+          throw new Error(`Backup original file checksum mismatch for ${hash}`);
+        }
+        decodedOriginals.push({ hash, bytes });
+      }
+    }
+
+    for (const item of decodedOriginals) {
+      const target = assertNoSymlinkPath(this.originalsDir, [item.hash]);
+      if (!fs.existsSync(target)) {
+        const tmp = `${target}.${randomUUID().slice(0, 6)}.tmp`;
+        fs.writeFileSync(tmp, item.bytes);
+        fs.renameSync(tmp, target);
+      }
     }
 
     this.#db.exec("BEGIN IMMEDIATE");
@@ -1724,11 +1861,15 @@ export class KnowledgeStore {
       throw err;
     }
 
+    const cfg = this.readConfig();
+    const needsVectorRebuild = cfg.embeddings !== null && doc.versions.length > 0;
     return {
       collections: doc.collections.length,
       sources: doc.sources.length,
       versions: doc.versions.length,
       candidates: (doc.candidates ?? []).length,
+      originals: decodedOriginals.length,
+      needsVectorRebuild,
     };
   }
 }
